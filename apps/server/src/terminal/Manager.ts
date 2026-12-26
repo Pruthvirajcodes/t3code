@@ -352,6 +352,7 @@ interface TerminalSessionState {
   status: TerminalSessionStatus;
   pid: number | null;
   history: BoundedTerminalHistory;
+  historyOffloaded: boolean;
   sessionGeneration: string;
   outputDeltas: Array<TerminalOutputDeltaEntry | undefined>;
   outputDeltaHead: number;
@@ -1399,6 +1400,30 @@ export class BoundedTerminalHistory {
     this.lastCodeUnit = undefined;
     this.sequenceState = TERMINAL_SEQUENCE_GROUND;
     this.cachedValue = "";
+  }
+
+  isEmpty(): boolean {
+    return this.byteLength === 0;
+  }
+
+  currentByteLength(): number {
+    return this.byteLength;
+  }
+
+  persistedCursor(fileBytes: number): TerminalHistoryPersistenceCursor {
+    return {
+      generation: this.generation,
+      offset: this.appendedLength,
+      fileBytes,
+    };
+  }
+
+  isPersistedAt(cursor: TerminalHistoryPersistenceCursor | undefined): boolean {
+    return (
+      cursor !== undefined &&
+      cursor.generation === this.generation &&
+      cursor.offset === this.appendedLength
+    );
   }
 
   persistenceUpdate(previous?: TerminalHistoryPersistenceCursor) {
@@ -3126,17 +3151,26 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       const update = request.history.persistenceUpdate(
         request.immediate ? undefined : persistedHistory.get(request.history),
       );
-      if (update.append && update.data.length === 0) return;
+      if (update.append && update.data.length === 0) {
+        yield* offloadInactiveSessionHistory(threadId, terminalId, request.history);
+        return;
+      }
       // An append may partially succeed before failing. Retry from a full snapshot,
       // never from an uncertain file offset.
       persistedHistory.delete(request.history);
+      let persisted = false;
       yield* fileSystem
         .writeFileString(historyPath(threadId, terminalId), update.data, {
           flag: update.append ? "a" : "w",
         })
         .pipe(
           historyWrites.withPermits(1),
-          Effect.tap(() => Effect.sync(() => persistedHistory.set(request.history, update.cursor))),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              persistedHistory.set(request.history, update.cursor);
+              persisted = true;
+            }),
+          ),
           Effect.catch((error) =>
             Effect.logWarning("failed to persist terminal history", {
               threadId,
@@ -3145,6 +3179,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             }),
           ),
         );
+      if (persisted) {
+        yield* offloadInactiveSessionHistory(threadId, terminalId, request.history);
+      }
     }),
   });
 
@@ -3399,6 +3436,92 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const canEvictSession = (session: TerminalSessionState) =>
     (session.status === "exited" || session.status === "error") && !reservedSessions.has(session);
 
+  const canOffloadSessionHistory = (session: TerminalSessionState, key: string) =>
+    canEvictSession(session) &&
+    (terminalViewers.get(key)?.size ?? 0) === 0 &&
+    (sessionEventListeners.get(key)?.size ?? 0) === 0;
+
+  const offloadSessionHistory = (session: TerminalSessionState) => {
+    const hadHistory = !session.history.isEmpty();
+    if (hadHistory) {
+      closedHistories.add(session.history);
+      session.history = new BoundedTerminalHistory(historyLineLimit, "", historyByteLimit);
+      session.historyOffloaded = true;
+    }
+    session.outputDeltas = [];
+    session.outputDeltaHead = 0;
+    session.outputDeltaBytes = 0;
+    session.outputDeltaEvictedThroughSequence = session.eventSequence;
+    session.outputDeltaBasePending = false;
+    session.outputDeltaTrailingHighSurrogate = false;
+  };
+
+  // Once an exited/errored terminal has no viewers and its log is flushed to disk, release its
+  // in-memory chunks and delta buffer so inactive sessions do not pin megabytes of V8 heap.
+  const offloadInactiveSessionHistory = (
+    threadId: string,
+    terminalId: string,
+    expectedHistory?: BoundedTerminalHistory,
+  ) =>
+    modifyManagerState((state) => {
+      const key = toSessionKey(threadId, terminalId);
+      const session = state.sessions.get(key);
+      if (
+        session === undefined ||
+        session.historyOffloaded ||
+        (expectedHistory !== undefined && session.history !== expectedHistory) ||
+        !canOffloadSessionHistory(session, key)
+      ) {
+        return [undefined, state] as const;
+      }
+      const hasHistory = !session.history.isEmpty();
+      if (!hasHistory && session.outputDeltas.length === 0) {
+        return [undefined, state] as const;
+      }
+      if (hasHistory && !session.history.isPersistedAt(persistedHistory.get(session.history))) {
+        return [undefined, state] as const;
+      }
+      offloadSessionHistory(session);
+      return [undefined, state] as const;
+    });
+
+  const ensureHistoryLoaded = Effect.fn("terminal.ensureHistoryLoaded")(function* (
+    session: TerminalSessionState,
+    attachInput?: {
+      readonly afterSequence?: number | undefined;
+      readonly sessionGeneration?: string | undefined;
+      readonly maxHistoryBytes?: number | undefined;
+    },
+  ) {
+    if (!session.historyOffloaded) return;
+    if (
+      attachInput !== undefined &&
+      incrementalSnapshotHistory(
+        session,
+        attachInput.afterSequence,
+        attachInput.sessionGeneration,
+        attachInput.maxHistoryBytes,
+      ) !== null
+    ) {
+      return;
+    }
+    yield* flushPersist(session.threadId, session.terminalId);
+    const loaded = yield* readHistory(session.threadId, session.terminalId);
+    const cursor = loaded.persistedCursor(loaded.currentByteLength());
+    yield* modifyManagerState((state) => {
+      if (
+        state.sessions.get(toSessionKey(session.threadId, session.terminalId)) !== session ||
+        !session.historyOffloaded
+      ) {
+        return [undefined, state] as const;
+      }
+      persistedHistory.set(loaded, cursor);
+      session.history = loaded;
+      session.historyOffloaded = false;
+      return [undefined, state] as const;
+    });
+  });
+
   const evictInactiveSessionsIfNeeded = Effect.fn("terminal.evictInactiveSessionsIfNeeded")(
     function* () {
       yield* modifyManagerState((state) => {
@@ -3558,6 +3681,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         exitSignal: action.exitSignal,
       });
       yield* evictInactiveSessionsIfNeeded();
+      yield* offloadInactiveSessionHistory(action.threadId, action.terminalId);
       return;
     }
   });
@@ -3592,6 +3716,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     });
     yield* startKillEscalation(process, session.threadId, session.terminalId);
     yield* evictInactiveSessionsIfNeeded();
+    yield* offloadInactiveSessionHistory(session.threadId, session.terminalId);
   });
 
   const trySpawn = Effect.fn("terminal.trySpawn")(function* (
@@ -3907,7 +4032,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     if (Option.isSome(session)) {
       yield* stopProcess(session.value);
       yield* unregisterTerminal({ threadId, terminalId });
-      yield* persistHistory(threadId, terminalId, session.value.history);
+      if (!session.value.historyOffloaded) {
+        yield* persistHistory(threadId, terminalId, session.value.history);
+      }
     }
 
     yield* flushPersist(threadId, terminalId);
@@ -4184,7 +4311,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         Effect.gen(function* () {
           if (!session) return;
           reservedSessions.delete(session);
-          if (canEvictSession(session)) yield* evictInactiveSessionsIfNeeded();
+          if (canEvictSession(session)) {
+            yield* evictInactiveSessionsIfNeeded();
+            yield* offloadInactiveSessionHistory(session.threadId, session.terminalId);
+          }
         }),
     );
     if (!existing) {
@@ -4209,6 +4339,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         status: "starting",
         pid: null,
         history,
+        historyOffloaded: false,
         sessionGeneration: nextSessionGeneration(),
         outputDeltas: [],
         outputDeltaHead: 0,
@@ -4289,6 +4420,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       liveSession.worktreePath = nextWorktreePath;
       liveSession.runtimeEnv = nextRuntimeEnv;
       liveSession.runtimeUnsetEnv = nextRuntimeUnsetEnv;
+      liveSession.historyOffloaded = false;
       liveSession.history.clear();
       liveSession.pendingHistoryControlSequence = "";
       liveSession.pendingProcessEvents = [];
@@ -4300,6 +4432,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       liveSession.runtimeEnv = nextRuntimeEnv;
       liveSession.runtimeUnsetEnv = nextRuntimeUnsetEnv;
       liveSession.worktreePath = nextWorktreePath;
+      liveSession.historyOffloaded = false;
       liveSession.history.clear();
       liveSession.pendingHistoryControlSequence = "";
       liveSession.pendingProcessEvents = [];
@@ -4417,6 +4550,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     if (!input.resume && input.stopOnSettle !== undefined) {
       session.stopOnSettle = input.stopOnSettle;
     }
+    yield* ensureHistoryLoaded(session, input);
     return snapshotForAttach(session, input);
   });
 
@@ -4462,6 +4596,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         listeners.delete(listener);
         if (listeners.size === 0) {
           sessionEventListeners.delete(key);
+          if ((terminalViewers.get(key)?.size ?? 0) === 0) {
+            runFork(offloadInactiveSessionHistory(threadId, terminalId));
+          }
         }
       };
       // Transfer ownership before an interrupt can discard the returned handle.
@@ -4601,7 +4738,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       if (!retained) return;
       retained = false;
       if (releaseViewer(sessionKey, viewer)) {
-        runFork(withThreadLock(input.threadId, applySharedGrid(input.threadId, input.terminalId)));
+        runFork(
+          withThreadLock(
+            input.threadId,
+            applySharedGrid(input.threadId, input.terminalId).pipe(
+              Effect.andThen(offloadInactiveSessionHistory(input.threadId, input.terminalId)),
+            ),
+          ),
+        );
       }
     };
   };
@@ -4651,6 +4795,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     streamSession(
       input,
       requireSession(input.threadId, input.terminalId).pipe(
+        Effect.tap((session) => ensureHistoryLoaded(session, input)),
         Effect.map((session) => snapshotForAttach(session, input)),
       ),
       listener,
@@ -4666,6 +4811,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     streamSession(
       input,
       getSession(input.threadId, input.terminalId).pipe(
+        Effect.tap((session) =>
+          Option.isSome(session) ? ensureHistoryLoaded(session.value) : Effect.void,
+        ),
         Effect.map((session) =>
           Option.isSome(session)
             ? snapshot(session.value, input.supportsSnapshotSequenceState, input.maxHistoryBytes)
@@ -5139,6 +5287,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             "",
           );
         }
+        session.historyOffloaded = false;
         session.history.clear();
         session.pendingProcessEvents = queuedExit ? [queuedExit] : [];
         session.pendingProcessEventIndex = 0;

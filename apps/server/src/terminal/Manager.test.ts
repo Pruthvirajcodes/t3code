@@ -3395,4 +3395,105 @@ it.layer(
         expect(caughtUp.sequence).toBe(missed.sequence);
       }),
   );
+
+  it.effect(
+    "offloads exited terminal history after persist, rehydrates on observe, and preserves disk log on close",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const writes = yield* Queue.unbounded<{
+          readonly filePath: string;
+          readonly data: string;
+        }>();
+        const { manager, ptyAdapter } = yield* createManager(100).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            writeFileString: (filePath, data, options) =>
+              fs
+                .writeFileString(filePath, data, options)
+                .pipe(Effect.tap(() => Queue.offer(writes, { filePath, data }))),
+          }),
+        );
+        const input = openInput({ terminalId: "offload-term" });
+        const opened = yield* manager.open(input);
+        const process = ptyAdapter.processes[0]!;
+
+        const firstOut = yield* Deferred.make<number>();
+        const exited = yield* Deferred.make<number>();
+        const stopSub = yield* manager.subscribe((event) => {
+          if (
+            event.type === "output" &&
+            event.data === "line-1\n" &&
+            event.sequence !== undefined
+          ) {
+            return Deferred.succeed(firstOut, event.sequence).pipe(Effect.asVoid);
+          }
+          if (event.type === "exited" && event.sequence !== undefined) {
+            return Deferred.succeed(exited, event.sequence).pipe(Effect.asVoid);
+          }
+          return Effect.void;
+        });
+        process.emitData("line-1\n");
+        const seqAfterFirst = yield* Deferred.await(firstOut);
+        process.emitData("line-2\n");
+        process.emitExit({ exitCode: 0, signal: 0 });
+        const exitSequence = yield* Deferred.await(exited);
+        stopSub();
+
+        // Await the persisted write triggered by process exit.
+        let persistedText = "";
+        let logFile = "";
+        while (!persistedText.includes("line-2\n")) {
+          const write = yield* Queue.take(writes);
+          logFile = write.filePath;
+          persistedText += write.data;
+        }
+        expect(yield* readFileString(logFile)).toBe("line-1\nline-2\n");
+        // Let persistWorker complete its synchronous post-write offload step.
+        yield* Effect.yieldNow;
+
+        // A caught-up observer gets an empty incremental snapshot without needing to reload history.
+        const caughtUpEvents: TerminalAttachStreamEvent[] = [];
+        const stopCaughtUp = yield* manager.observeStream(
+          {
+            threadId: input.threadId,
+            terminalId: input.terminalId,
+            afterSequence: exitSequence,
+            sessionGeneration: opened.sessionGeneration,
+          },
+          (event) => Effect.sync(() => caughtUpEvents.push(event)),
+        );
+        stopCaughtUp();
+        const caughtUpSnap = caughtUpEvents.find((event) => event.type === "snapshot")?.snapshot;
+        expect(caughtUpSnap?.incremental).toBe(true);
+        expect(caughtUpSnap?.history).toBe("");
+
+        // A stale cursor sees evicted deltas (proving offload dropped outputDeltas) and lazily rehydrates full history from disk.
+        const behindEvents: TerminalAttachStreamEvent[] = [];
+        const stopBehind = yield* manager.observeStream(
+          {
+            threadId: input.threadId,
+            terminalId: input.terminalId,
+            afterSequence: seqAfterFirst,
+            sessionGeneration: opened.sessionGeneration,
+          },
+          (event) => Effect.sync(() => behindEvents.push(event)),
+        );
+        stopBehind();
+        const behindSnap = behindEvents.find((event) => event.type === "snapshot")?.snapshot;
+        expect(behindSnap?.incremental).not.toBe(true);
+        expect(behindSnap?.status).toBe("exited");
+        expect(behindSnap?.history).toBe("line-1\nline-2\n");
+        expect(ptyAdapter.processes).toHaveLength(1);
+
+        // Allow re-offload after stopBehind, then close with deleteHistory: false and verify disk log stays intact.
+        yield* Effect.yieldNow;
+        yield* manager.close({
+          threadId: input.threadId,
+          terminalId: input.terminalId,
+          deleteHistory: false,
+        });
+        expect(yield* readFileString(logFile)).toBe("line-1\nline-2\n");
+      }),
+  );
 });
