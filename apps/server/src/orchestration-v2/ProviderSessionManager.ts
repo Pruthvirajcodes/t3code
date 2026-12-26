@@ -617,6 +617,30 @@ export const layerWithOptions = (
           : portDiscovery.value
               .hasAgentServerForThreads(threadIds)
               .pipe(Effect.catchCause(() => Effect.succeed(false)));
+      const hasPendingLiveRuntimeRequestFor = (
+        threadIds: ReadonlySet<ThreadId>,
+        providerSessionId: ProviderSessionId,
+      ) =>
+        Effect.findFirst(threadIds, (threadId) =>
+          projectionStore
+            .getThreadRecords(threadId, ["runtimeRequests"], {
+              runtimeRequestStatuses: ["pending"],
+            })
+            .pipe(
+              Effect.map(({ runtimeRequests }) =>
+                runtimeRequests.some(
+                  (request) =>
+                    request.status === "pending" &&
+                    request.responseCapability.type === "live" &&
+                    request.responseCapability.providerSessionId === providerSessionId,
+                ),
+              ),
+              Effect.catchTags({
+                ProjectionStoreThreadNotFoundError: () => Effect.succeed(false),
+              }),
+              Effect.orElseSucceed(() => true),
+            ),
+        ).pipe(Effect.map(Option.isSome));
       const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
       // Read live: Codex per turn (its shared session outlives a toggle), Claude per query.
       // Unreadable settings keep it off.
@@ -2219,10 +2243,24 @@ export const layerWithOptions = (
             : yield* hasListeningAgentServerFor(entry.attachedThreadIds);
           const holdsSkillHooks =
             probedRuntime.holdsSkillHooks !== undefined && (yield* probedRuntime.holdsSkillHooks);
+          // Re-checked under requestEventPermit in removeLiveEntry so a late session-scoped
+          // approval or question cannot be torn down by an in-flight idle check.
+          const keepIf = Ref.get(sessions).pipe(
+            Effect.flatMap((latest) => {
+              const latestEntry = latest.get(key);
+              if (latestEntry?.runtime !== probedRuntime) return Effect.succeed(false);
+              return hasPendingLiveRuntimeRequestFor(
+                latestEntry.attachedThreadIds,
+                input.providerSessionId,
+              );
+            }),
+          );
+          const hasPendingLiveRuntimeRequest = yield* keepIf;
           const hasPendingWork =
             hasPendingRuntimeWork ||
             hasListeningAgentServer ||
             holdsSkillHooks ||
+            hasPendingLiveRuntimeRequest ||
             // Releasing the session drops its background copies, while preparing and once ready.
             (yield* Ref.get(entry.preparingCompactions)) > 0 ||
             (yield* Ref.get(entry.readyCompactions)).size > 0 ||
@@ -2230,7 +2268,7 @@ export const layerWithOptions = (
             Option.isSome(
               yield* Effect.findFirst(entry.idleThreadUnloads.values(), ({ threadId }) =>
                 delegatedChildArchive(threadId).pipe(
-                  Effect.map((child) => child === "awaiting_delivery"),
+                  Effect.map((child) => child === "awaiting_delivery" || child === "lookup_failed"),
                 ),
               ),
             );
@@ -2238,7 +2276,11 @@ export const layerWithOptions = (
             const now = yield* Clock.currentTimeMillis;
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;
             // Closing the process would kill work that ends with it, so only cap pins it would survive.
-            const processBound = runtimeProcessBound || hasListeningAgentServer || holdsSkillHooks;
+            const processBound =
+              runtimeProcessBound ||
+              hasListeningAgentServer ||
+              holdsSkillHooks ||
+              hasPendingLiveRuntimeRequest;
             if (processBound || now - pinnedSinceMs < maxIdlePinMs) {
               const shouldContinuePin = yield* Ref.modify(sessions, (latest) => {
                 const latestEntry = latest.get(key);
@@ -2262,6 +2304,7 @@ export const layerWithOptions = (
                 pinnedForMs: now - pinnedSinceMs,
                 ...(hasListeningAgentServer ? { listeningAgentServer: true } : {}),
                 ...(holdsSkillHooks ? { skillHooks: true } : {}),
+                ...(hasPendingLiveRuntimeRequest ? { pendingRuntimeRequest: true } : {}),
               });
               return "retry";
             }
@@ -2283,12 +2326,13 @@ export const layerWithOptions = (
               }),
             { discard: true },
           );
-          // Adapter probes yield; guard busyTurns and idleFiber atomically when removing the entry.
+          // Adapter probes yield; guard busyTurns, idleFiber, and late live requests atomically.
           yield* releaseEntry({
             providerSessionId: input.providerSessionId,
             reason: "idle_timeout",
             cancelIdleFiber: false,
             onlyIfIdleFiber: input.idleFiber,
+            keepIf,
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("orchestration-v2.driver-session.idle-release-failed", {
@@ -2299,6 +2343,9 @@ export const layerWithOptions = (
             // The session has left the live map, so a Stop here would leave its process running.
             Effect.uninterruptible,
           );
+          if ((yield* Ref.get(sessions)).get(key)?.idleFiber === input.idleFiber) {
+            return "retry";
+          }
         },
       );
 
@@ -2804,7 +2851,13 @@ export const layerWithOptions = (
             ? "ready"
             : undefined;
         },
-        (effect) => effect.pipe(Effect.orElseSucceed(() => undefined)),
+        (effect) =>
+          effect.pipe(
+            Effect.catchTags({
+              ProjectionStoreThreadNotFoundError: () => Effect.undefined,
+            }),
+            Effect.orElseSucceed(() => "lookup_failed" as const),
+          ),
       );
 
       // The projection includes native children owned by other app threads;
@@ -2914,6 +2967,10 @@ export const layerWithOptions = (
                       .pipe(Effect.catchCause(() => Effect.succeed(false)));
               if (
                 hasPendingWork ||
+                (yield* hasPendingLiveRuntimeRequestFor(
+                  new Set([input.threadId]),
+                  input.providerSessionId,
+                )) ||
                 (input.archiveOnly !== true &&
                   (yield* hasListeningAgentServerFor(new Set([input.threadId]))))
               ) {
@@ -2921,7 +2978,7 @@ export const layerWithOptions = (
               }
               const child = yield* delegatedChildArchive(input.threadId);
               // Unloading now would miss the archive once the parent takes the result.
-              if (child === "awaiting_delivery") {
+              if (child === "awaiting_delivery" || child === "lookup_failed") {
                 return "retry" as const;
               }
               const archive = child === "ready";

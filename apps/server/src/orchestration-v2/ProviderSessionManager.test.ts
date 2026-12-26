@@ -7,6 +7,7 @@ import {
   EnvironmentId,
   EventId,
   ProjectId,
+  RuntimeRequestId,
   ThreadId,
   type ProviderSessionId,
 } from "@t3tools/contracts/baseSchemas";
@@ -749,6 +750,11 @@ function layerTest(input: {
   readonly portDiscoveryLayer?: Layer.Layer<PortScanner.PortDiscovery>;
   readonly commandOutputLayer?: Layer.Layer<CommandOutputHub.CommandOutputHub>;
   readonly toolCallSweepGate?: ToolCallSweepGate;
+  readonly managerProjectionLayer?: Layer.Layer<
+    ProjectionStore.ProjectionStoreV2,
+    never,
+    ProjectionStore.ProjectionStoreV2
+  >;
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -887,6 +893,9 @@ function layerTest(input: {
           ...(input.serverSettingsLayer === undefined ? [] : [input.serverSettingsLayer]),
           layerTestProjectService,
           ...(input.portDiscoveryLayer === undefined ? [] : [input.portDiscoveryLayer]),
+          ...(input.managerProjectionLayer === undefined
+            ? []
+            : [input.managerProjectionLayer.pipe(Layer.provide(layerTestStores))]),
           ...(input.toolCallSweepGate === undefined
             ? []
             : [layerGatedToolCallSweepProjectionStore(input.toolCallSweepGate)]),
@@ -3716,4 +3725,292 @@ it.effect("ProviderSessionManagerV2 sends the feedback mode with every turn it s
       Effect.scoped,
     );
   }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 keeps an idle session alive for pending and late live runtime requests",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const probes = yield* Queue.unbounded<number>();
+      const probeCount = yield* Ref.make(0);
+      const firstProbePaused = yield* Deferred.make<void>();
+      const resumeFirstProbe = yield* Deferred.make<void>();
+      const eventStreamsEnded = yield* Queue.unbounded<ProviderSessionId>();
+      const hasPendingBackgroundWork = Ref.updateAndGet(probeCount, (n) => n + 1).pipe(
+        Effect.tap((n) => Queue.offer(probes, n)),
+        Effect.tap((n) =>
+          n === 1
+            ? Deferred.succeed(firstProbePaused, undefined).pipe(
+                Effect.andThen(Deferred.await(resumeFirstProbe)),
+              )
+            : Effect.void,
+        ),
+        Effect.as(false),
+      );
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-live-request-pin");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const nodeId = idAllocator.derive.rootNode({ runId });
+        const requestId = RuntimeRequestId.make("request-live-idle-pin");
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+
+        // Pause the first idle check mid-probe and persist a late session-scoped live approval.
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Queue.take(probes), 1);
+        yield* Deferred.await(firstProbePaused);
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "runtime-request.updated",
+              threadId,
+              nodeId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: {
+                id: requestId,
+                nodeId,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: { type: "live", providerSessionId },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+          ],
+        });
+        yield* Deferred.succeed(resumeFirstProbe, undefined);
+
+        // The late live request vetoes the first release and keeps the session pinned past maxIdlePinMs: 0.
+        yield* TestClock.adjust("1 second");
+        assert.equal(
+          yield* Effect.raceFirst(
+            Queue.take(probes).pipe(Effect.map((n) => `probe:${n}`)),
+            Queue.take(eventStreamsEnded).pipe(Effect.as("released")),
+          ),
+          "probe:2",
+        );
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        const pendingProjection = yield* projectionStore.getThreadRecords(
+          threadId,
+          ["runtimeRequests"],
+          { runtimeRequestStatuses: ["pending"] },
+        );
+        assert.equal(pendingProjection.runtimeRequests.length, 1);
+
+        // Once the request resolves, the next idle timeout releases the session.
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "runtime-request.updated",
+              threadId,
+              nodeId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: {
+                id: requestId,
+                nodeId,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "resolved",
+                responseCapability: { type: "live", providerSessionId },
+                createdAt: now,
+                resolvedAt: now,
+              },
+            },
+          ],
+        });
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Queue.take(probes), 3);
+        assert.equal(yield* Queue.take(eventStreamsEnded), providerSessionId);
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            capabilities: ExclusiveCapabilities,
+            idleTimeoutMs: 1_000,
+            maxIdlePinMs: 0,
+            hasPendingBackgroundWork,
+            eventStreamsEnded,
+          }),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 retries idle unload and release when delegated child delivery lookup fails",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const unloads = yield* Queue.unbounded<string>();
+      const parentReads = yield* Ref.make(0);
+      const failedReads = yield* Queue.unbounded<number>();
+      const parentThreadId = ThreadId.make("thread-provider-session-manager-read-err-parent");
+      const childThreadId = ThreadId.make("thread-provider-session-manager-read-err-child");
+      const managerProjectionLayer = Layer.effect(
+        ProjectionStore.ProjectionStoreV2,
+        Effect.gen(function* () {
+          const delegate = yield* ProjectionStore.ProjectionStoreV2;
+          return ProjectionStore.ProjectionStoreV2.of({
+            ...delegate,
+            getThreadRecords: (id, fields, filter) => {
+              const read = delegate.getThreadRecords(id, fields, filter);
+              if (id === parentThreadId && filter?.subagentIds !== undefined) {
+                return Ref.updateAndGet(parentReads, (n) => n + 1).pipe(
+                  Effect.flatMap((n) =>
+                    n <= 2
+                      ? Queue.offer(failedReads, n).pipe(
+                          Effect.andThen(
+                            Effect.fail(
+                              new ProjectionStore.ProjectionStoreReadError({
+                                threadId: parentThreadId,
+                              }),
+                            ),
+                          ),
+                        )
+                      : read,
+                  ),
+                );
+              }
+              return read;
+            },
+          });
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const parentRunId = idAllocator.derive.run({ threadId: parentThreadId, ordinal: 1 });
+        const childRunId = idAllocator.derive.run({ threadId: childThreadId, ordinal: 1 });
+        const taskId = idAllocator.derive.rootNode({ runId: childRunId });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const childProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: childThreadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-read-err-child",
+        });
+        const childCreated = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId: childThreadId,
+          now,
+          delegatedBy: parentThreadId,
+        });
+        const writeDelivery = (delivery: "claimed" | "delivered") =>
+          Effect.gen(function* () {
+            yield* eventSink.write({
+              events: [
+                {
+                  id: yield* idAllocator.allocate.event({ threadId: parentThreadId }),
+                  type: "subagent.updated",
+                  threadId: parentThreadId,
+                  nodeId: taskId,
+                  providerInstanceId: modelSelection.instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: taskId,
+                    threadId: parentThreadId,
+                    runId: parentRunId,
+                    parentNodeId: idAllocator.derive.rootNode({ runId: parentRunId }),
+                    origin: "app_owned",
+                    createdBy: "agent",
+                    driver: CODEX_DRIVER,
+                    providerInstanceId: modelSelection.instanceId,
+                    providerThreadId: childProviderThread.id,
+                    childThreadId,
+                    nativeTaskRef: null,
+                    prompt: "Delegated work",
+                    title: null,
+                    model: null,
+                    completionDelivery: { state: delivery, observedByRunId: null },
+                    status: "completed",
+                    result: "Done.",
+                    startedAt: now,
+                    completedAt: now,
+                    updatedAt: now,
+                  },
+                },
+              ],
+            });
+          });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: parentThreadId, now }),
+            {
+              ...childCreated,
+              payload: { ...childCreated.payload, forkedFrom: { type: "node", nodeId: taskId } },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: childThreadId }),
+              type: "provider-thread.updated",
+              threadId: childThreadId,
+              occurredAt: now,
+              payload: childProviderThread,
+            },
+          ],
+        });
+        yield* writeDelivery("claimed");
+
+        const runtime = yield* manager.open({
+          threadId: childThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.resumeThread({ providerThread: childProviderThread });
+        yield* manager.holdForTurnStart(
+          { providerSessionId, providerThreadId: childProviderThread.id, runOrdinal: 1 },
+          Effect.void,
+        );
+
+        // First idle tick hits transient ProjectionStoreReadError on both thread unload and session check.
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Queue.take(failedReads), 1);
+        assert.equal(yield* Queue.take(failedReads), 2);
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        assert.deepEqual(yield* Queue.clear(unloads), []);
+
+        // Once the parent marks delivery settled, the next tick archives the child and closes the session.
+        yield* writeDelivery("delivered");
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Queue.take(unloads), "archive:native-read-err-child");
+        assert.equal(yield* Queue.take(unloads), "close");
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            unloads,
+            managerProjectionLayer,
+          }),
+        ),
+        Effect.scoped,
+      );
+    }),
 );
