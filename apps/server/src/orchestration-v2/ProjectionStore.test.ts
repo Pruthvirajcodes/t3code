@@ -54,6 +54,7 @@ import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ThreadHistoryPaging from "./threadHistoryPaging.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import {
@@ -14338,12 +14339,27 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ord++,
           "Watching PR now.",
         );
-        const anchoredSnap = yield* store.getThreadSnapshotWindow(anchorThread, {
-          rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
-          userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
-          deferWork: "turn",
-          anchorItemId: TurnItemId.make(`item:${anchorThread}:tool:${watchOrd}`),
-        });
+        // Resolving the watch tool requires a second plan. Reuse the earlier work rows.
+        const anchoredSnap = yield* Effect.acquireUseRelease(
+          Effect.sync(() => vi.spyOn(ThreadHistoryPaging, "planDeferredWorkGroups")),
+          (plan) =>
+            Effect.gen(function* () {
+              const snapshot = yield* store.getThreadSnapshotWindow(anchorThread, {
+                rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+                userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+                deferWork: "turn",
+                anchorItemId: TurnItemId.make(`item:${anchorThread}:tool:${watchOrd}`),
+              });
+              const anchors = plan.mock.calls.map(([rows]) =>
+                rows.find((row) => row.sourceItemId === `item:${anchorThread}:cmd:2`),
+              );
+              assert.isAtLeast(anchors.length, 2);
+              assert.isDefined(anchors[0]);
+              assert.strictEqual(anchors[1], anchors[0]);
+              return snapshot;
+            }),
+          (plan) => Effect.sync(() => plan.mockRestore()),
+        );
         const anchoredIds = new Set(
           anchoredSnap.projection.visibleTurnItems.map((row) => String(row.sourceItemId)),
         );

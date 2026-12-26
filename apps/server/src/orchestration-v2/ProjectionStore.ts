@@ -5150,75 +5150,79 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             `,
           ]);
           const anchorCutoffOrdinal = anchorCutoffRows[0]?.ordinal;
+          // These rows belong to this snapshot. Build them once, then fill in only the
+          // work details requested by the fold rules before replanning affected runs.
+          const toPlanRow = (row: (typeof runMetaRows)[number], position: number) => ({
+            position,
+            visibility: "local" as const,
+            sourceThreadId: threadId,
+            sourceItemId: TurnItemId.make(row.turn_item_id),
+            item: {
+              id: row.turn_item_id,
+              type: row.type,
+              runId: row.run_id,
+              status: row.status,
+              parentItemId: row.parent_item_id,
+              ordinal: row.ordinal,
+              runStatus: "completed",
+              attemptId: row.attempt_id,
+              attemptStatus: row.attempt_status,
+              persistentOutput: row.persistent_output === 1,
+              text: row.assistant_text ?? undefined,
+              phase: assistantPhase(row.assistant_phase),
+              delivery: row.assistant_delivery === "async" ? ("async" as const) : undefined,
+              streaming:
+                row.assistant_streaming === null ? undefined : row.assistant_streaming === 1,
+              hasAttachments: row.assistant_has_attachments === 1,
+              isWorkflowSubagent: row.is_workflow_subagent === 1,
+              hasQuestionAnswer: row.has_question_answer === 1,
+              workDetailsUnread: row.type === "dynamic_tool" || row.type === "command_execution",
+              toolName: null as string | null,
+              isWorkspacePreparation: false,
+              ...(row.input_intent === null ? {} : { inputIntent: row.input_intent }),
+            },
+          });
+          type PlanRow = ReturnType<typeof toPlanRow>;
           const runMetaByRunId = new Map<string, Array<(typeof runMetaRows)[number]>>();
           for (const row of runMetaRows) {
             const list = runMetaByRunId.get(row.run_id);
             if (list) list.push(row);
             else runMetaByRunId.set(row.run_id, [row]);
           }
-          // Tool names and workspace preparation live in the payload with the tool output. The
-          // fold rules consult them for few rows (before a steer, an answer, or a short last
-          // reply), so plan with them unread and read only the rows the rules ask for.
-          const workDetailsById = new Map<string, TurnFoldWorkDetails>();
-          const toPlanRows = (
-            runId: string,
-            metaRows: ReadonlyArray<(typeof runMetaRows)[number]>,
-          ) =>
-            metaRows.map((row, position) => {
-              const phase = assistantPhase(row.assistant_phase);
-              return {
-                position,
-                visibility: "local" as const,
-                sourceThreadId: threadId,
-                sourceItemId: TurnItemId.make(row.turn_item_id),
-                item: {
-                  id: row.turn_item_id,
-                  type: row.type,
-                  runId,
-                  status: row.status,
-                  parentItemId: row.parent_item_id,
-                  ordinal: row.ordinal,
-                  runStatus: "completed",
-                  attemptId: row.attempt_id,
-                  attemptStatus: row.attempt_status,
-                  persistentOutput: row.persistent_output === 1,
-                  ...(row.input_intent === null ? {} : { inputIntent: row.input_intent }),
-                  ...(row.assistant_text === null ? {} : { text: row.assistant_text }),
-                  ...(phase === undefined ? {} : { phase }),
-                  ...(row.assistant_delivery === "async" ? { delivery: "async" as const } : {}),
-                  ...(row.assistant_streaming === null
-                    ? {}
-                    : { streaming: row.assistant_streaming === 1 }),
-                  ...(row.assistant_has_attachments === 1 ? { hasAttachments: true } : {}),
-                  ...(row.is_workflow_subagent === 1 ? { isWorkflowSubagent: true } : {}),
-                  ...(row.has_question_answer === 1 ? { hasQuestionAnswer: true } : {}),
-                  ...turnFoldWorkDetails(row.type, row.turn_item_id, workDetailsById),
-                },
-              };
-            });
-          const plannedByRunId = new Map<
-            string,
-            ReadonlyArray<DeferredWorkGroup<ReturnType<typeof toPlanRows>[number]>>
-          >();
+          // Only runs waiting for details need to keep expanded rows between passes.
+          const pendingRows = new Map<string, PlanRow[]>();
+          const plannedByRunId = new Map<string, ReadonlyArray<DeferredWorkGroup<PlanRow>>>();
           let runsToPlan = [...runMetaByRunId.keys()];
           while (runsToPlan.length > 0) {
-            const unreadItemIds = new Set<string>();
+            const unreadItems = new Map<string, PlanRow["item"]>();
             const replan = new Set<string>();
             for (const runId of runsToPlan) {
+              const rows = pendingRows.get(runId) ?? runMetaByRunId.get(runId)!.map(toPlanRow);
               plannedByRunId.set(
                 runId,
-                planDeferredWorkGroups(toPlanRows(runId, runMetaByRunId.get(runId)!), {
+                planDeferredWorkGroups(rows, {
                   mode: "turn",
                   latestStartedRunId,
                   onUnreadWorkRow: (row) => {
-                    unreadItemIds.add(row.sourceItemId);
+                    unreadItems.set(row.sourceItemId, row.item);
                     replan.add(runId);
                   },
                 }),
               );
+              if (replan.has(runId)) pendingRows.set(runId, rows);
+              else pendingRows.delete(runId);
             }
-            if (unreadItemIds.size > 0) {
-              yield* loadTurnFoldWorkDetails(threadId, unreadItemIds, workDetailsById);
+            if (unreadItems.size > 0) {
+              const loaded = new Map<string, TurnFoldWorkDetails>();
+              yield* loadTurnFoldWorkDetails(threadId, new Set(unreadItems.keys()), loaded);
+              for (const [id, item] of unreadItems) {
+                const details = loaded.get(id);
+                item.workDetailsUnread = false;
+                if (details !== undefined) {
+                  item.toolName = details.toolName;
+                  item.isWorkspacePreparation = details.isWorkspacePreparation;
+                }
+              }
             }
             runsToPlan = [...replan];
           }

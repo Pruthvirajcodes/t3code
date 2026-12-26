@@ -461,7 +461,7 @@ function computeCompletedRunTurnFoldInfo<Row extends HistoryRow>(
     for (let index = 0; index < runRows.length; index += 1) {
       const row = runRows[index]!;
       const { item } = row;
-      indexByRow.set(row, index);
+      if (isFoldableTurnItemCandidate(item)) indexByRow.set(row, index);
       if (item.type === "assistant_message") {
         if (item.streaming === true) hasStreamingAssistant = true;
         if (item.phase === "final_answer") finalAnswerIds.push(String(row.sourceItemId));
@@ -697,11 +697,17 @@ export function planDeferredWorkGroups<Row extends HistoryRow>(
       : undefined;
   const segments = new Map<string, number>();
   const groups = new Map<string, Row[]>();
+  // Bounded snapshots plan a run at a time. Avoid building and hashing the same
+  // composite key for every work row in a contiguous stretch of the same attempt.
+  let previousGroup: { runKey: string; attemptId: string; rows: Row[] } | undefined;
   for (const row of items) {
     const item = row.item;
     if (item.runId == null) continue;
     const runKey = `${row.sourceThreadId}:${item.runId}`;
-    if (item.type === "user_message") segments.set(runKey, (segments.get(runKey) ?? 0) + 1);
+    if (item.type === "user_message") {
+      previousGroup = undefined;
+      segments.set(runKey, (segments.get(runKey) ?? 0) + 1);
+    }
     if (blocked.has(item.runId)) continue;
     let eligible = isFoldableWorkItem(item);
     if (!eligible && mode === "turn" && item.attemptStatus !== "superseded") {
@@ -736,10 +742,16 @@ export function planDeferredWorkGroups<Row extends HistoryRow>(
       }
     }
     if (!eligible) continue;
-    const key = `${runKey}:${segments.get(runKey) ?? 0}:${item.attemptId ?? ""}`;
+    const attemptId = item.attemptId ?? "";
+    if (previousGroup?.runKey === runKey && previousGroup.attemptId === attemptId) {
+      previousGroup.rows.push(row);
+      continue;
+    }
+    const key = `${runKey}:${segments.get(runKey) ?? 0}:${attemptId}`;
     const group = groups.get(key) ?? [];
     group.push(row);
     groups.set(key, group);
+    previousGroup = { runKey, attemptId, rows: group };
   }
   const planned: DeferredWorkGroup<Row>[] = [];
   for (const group of groups.values()) {
