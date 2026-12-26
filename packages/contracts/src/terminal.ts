@@ -354,7 +354,13 @@ export const TerminalCloseInput = Schema.Struct({
   ...TerminalThreadInput.fields,
   terminalId: Schema.optional(TerminalIdSchema),
   deleteHistory: Schema.optional(Schema.Boolean),
-});
+  // Skip closing if the terminal's current process no longer matches (null matches an exited/errored terminal).
+  expectedPid: Schema.optionalKey(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
+}).check(
+  Schema.makeFilter(
+    ({ terminalId, expectedPid }) => expectedPid === undefined || terminalId !== undefined,
+  ),
+);
 export type TerminalCloseInput = typeof TerminalCloseInput.Type;
 
 export const TerminalSessionStatus = Schema.Literals(["starting", "running", "exited", "error"]);

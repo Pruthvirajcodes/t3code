@@ -266,9 +266,7 @@ export class TerminalManager extends Context.Service<
     readonly clear: (input: TerminalClearInput) => Effect.Effect<void, TerminalError>;
 
     /** Omit terminalId to close all sessions for the thread. */
-    readonly close: (
-      input: TerminalCloseInput & { readonly expectedPid?: number },
-    ) => Effect.Effect<void, TerminalError>;
+    readonly close: (input: TerminalCloseInput) => Effect.Effect<void, TerminalError>;
 
     readonly closeOnSettle: (input: { readonly threadId: string }) => Effect.Effect<void>;
 
@@ -5170,7 +5168,11 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         if (input.terminalId) {
           if (input.expectedPid !== undefined) {
             const session = yield* getSession(input.threadId, input.terminalId);
-            if (Option.isNone(session) || session.value.pid !== input.expectedPid) {
+            if (
+              Option.isNone(session) ||
+              session.value.pid !== input.expectedPid ||
+              (input.expectedPid === null && session.value.status === "starting")
+            ) {
               return;
             }
           }

@@ -3395,4 +3395,57 @@ it.layer(
         expect(caughtUp.sequence).toBe(missed.sequence);
       }),
   );
+
+  it.effect("close honors expectedPid so a stale close cannot kill a restarted terminal", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      const input = openInput({ terminalId: "race-close" });
+      const first = yield* manager.open(input);
+      if (first.pid === null) throw new Error("Expected a running terminal");
+      const firstProc = ptyAdapter.processes[0]!;
+
+      // Exit the first shell, then restart it via attachStream(restartIfNotRunning: true).
+      firstProc.emitExit({ exitCode: 0, signal: 0 });
+      const events: TerminalAttachStreamEvent[] = [];
+      const stopAttach = yield* manager.attachStream(
+        { ...input, restartIfNotRunning: true },
+        (event) => Effect.sync(() => events.push(event)),
+      );
+      stopAttach();
+      const restarted = events.find((event) => event.type === "snapshot")?.snapshot;
+      expect(restarted?.status).toBe("running");
+      expect(restarted?.pid).not.toBeNull();
+      expect(restarted?.pid).not.toBe(first.pid);
+      const secondProc = ptyAdapter.processes[1]!;
+
+      // A stale close targeting either the exited state (null) or the old PID must leave the restarted shell running.
+      yield* manager.close({
+        threadId: input.threadId,
+        terminalId: input.terminalId,
+        expectedPid: null,
+      });
+      yield* manager.close({
+        threadId: input.threadId,
+        terminalId: input.terminalId,
+        expectedPid: first.pid,
+      });
+      expect(secondProc.killed).toBe(false);
+
+      // Once the restarted shell exits, expectedPid: null closes the exited session cleanly.
+      secondProc.emitExit({ exitCode: 0, signal: 0 });
+      yield* manager.close({
+        threadId: input.threadId,
+        terminalId: input.terminalId,
+        expectedPid: null,
+      });
+      expect(
+        yield* manager
+          .observeStream(
+            { threadId: input.threadId, terminalId: input.terminalId },
+            () => Effect.void,
+          )
+          .pipe(Effect.flip),
+      ).toMatchObject({ _tag: "TerminalSessionLookupError" });
+    }),
+  );
 });

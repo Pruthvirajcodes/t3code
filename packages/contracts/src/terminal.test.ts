@@ -8,12 +8,14 @@ import {
   skipTerminalSnapshotContinuation,
   TERMINAL_WRITE_MAX_LENGTH,
   TerminalAttachInput,
+  TerminalCloseInput,
   TerminalOpenInput,
   terminalSequenceStateAfter,
 } from "./terminal.ts";
 
 const decodeTerminalOpenInput = Schema.decodeSync(TerminalOpenInput);
 const decodeTerminalAttachInput = Schema.decodeSync(TerminalAttachInput);
+const decodeTerminalCloseInput = Schema.decodeSync(TerminalCloseInput);
 
 describe("terminal snapshot replay after a clipped CSI", () => {
   it("keeps line breaks the terminal executed inside the CSI", () => {
@@ -78,5 +80,20 @@ describe("terminal path edge whitespace", () => {
       expect(decoded.cwd).toBe("/tmp/wt ");
       expect(decoded.worktreePath).toBe("/tmp/wt ");
     }
+  });
+});
+
+describe("TerminalCloseInput expectedPid", () => {
+  it("preserves positive or null expectedPid and requires terminalId when set", () => {
+    expect(
+      decodeTerminalCloseInput({ threadId: "thread-1", terminalId: "term-1", expectedPid: 42 }),
+    ).toMatchObject({ expectedPid: 42 });
+    expect(
+      decodeTerminalCloseInput({ threadId: "thread-1", terminalId: "term-1", expectedPid: null }),
+    ).toMatchObject({ expectedPid: null });
+    expect(() => decodeTerminalCloseInput({ threadId: "thread-1", expectedPid: null })).toThrow();
+    expect(() =>
+      decodeTerminalCloseInput({ threadId: "thread-1", terminalId: "term-1", expectedPid: 0 }),
+    ).toThrow();
   });
 });
